@@ -116,6 +116,7 @@ type Controller struct {
 	vehicleRefreshPending          bool
 	lastTeslaAttempt               time.Time
 	chargeStateConfirmationPending bool
+	chargingCurrentCheckPending    bool
 	vehicleObservationRestored     bool
 	lastVehicleObservation         *storage.VehicleObservation
 	startupReadAttempts            int
@@ -229,15 +230,23 @@ func (c *Controller) tick(ctx context.Context) {
 	// Tesla Fleet API charges $0.002 per vehicle_data call. We only poll when
 	// the controller state warrants it, using cached state for intermediate ticks.
 	chargeState := c.getCachedChargeState()
-	if c.shouldPollTesla(power.SurplusWatts) {
+	confirmCurrent := c.shouldConfirmChargingCurrent(power, chargeState)
+	if c.shouldPollTesla(power.SurplusWatts) || confirmCurrent {
 		c.mu.Lock()
 		c.vehicleRefreshPending = false
 		c.chargeStateConfirmationPending = false
+		if confirmCurrent {
+			c.chargingCurrentCheckPending = false
+		}
 		c.lastTeslaAttempt = time.Now()
 		if !c.startupRecoveryDone {
 			c.startupReadAttempts++
 		}
 		c.mu.Unlock()
+		if confirmCurrent {
+			c.logger.InfoContext(ctx, "confirming charging current before low-surplus stop",
+				"cached_amps", chargeState.AmpsActual, "pv_watts", power.PVWatts, "grid_watts", power.GridWatts)
+		}
 		fresh, err := c.vehicle.GetChargeState(ctx)
 		if err != nil || !fresh.IsOnline {
 			fresh = tesla.ChargeState{IsOnline: false}
@@ -628,7 +637,25 @@ func (c *Controller) canAdjustChargingAmps() bool {
 func (c *Controller) recordAmpsAdjust() {
 	c.mu.Lock()
 	c.lastAmpsAdjustAt = time.Now()
+	c.chargingCurrentCheckPending = true
 	c.mu.Unlock()
+}
+
+func (c *Controller) shouldConfirmChargingCurrent(power inverter.PowerData, cs tesla.ChargeState) bool {
+	if !cs.IsOnline || cs.State != "Charging" {
+		return false
+	}
+	c.mu.RLock()
+	pending := c.chargingCurrentCheckPending
+	mode := c.mode
+	lowCount := c.consecutiveLow
+	c.mu.RUnlock()
+	if !pending || mode != ModeAuto || lowCount+1 < c.cfg.DeadbandPolls {
+		return false
+	}
+	// A start confirmation can capture ramp-up current. Recheck once per amps
+	// command before that cached value causes a stop; never assume commanded amps.
+	return c.calculateAvailableAmps(power.SurplusWatts, power.GridWatts, cs) < c.cfg.MinChargeAmps
 }
 
 // maybeClearError auto-recovers from StateError once the failure backoff has
@@ -770,6 +797,9 @@ func (c *Controller) setCachedChargeState(cs tesla.ChargeState) {
 	c.cachedChargeState = cs
 	c.hasCachedState = true
 	c.lastTeslaPoll = time.Now()
+	if cs.State == "Charging" && cs.AmpsActual == c.lastChargeAmps {
+		c.chargingCurrentCheckPending = false
+	}
 }
 
 func (c *Controller) restoreVehicleObservation(ctx context.Context) {

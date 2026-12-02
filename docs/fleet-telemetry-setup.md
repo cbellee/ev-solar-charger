@@ -83,6 +83,14 @@ command cooldowns, and polling intervals remain unchanged. Allow approximately
 $0.002 per successful start/stop for this extra data read at the documented
 rate; see [cost optimisation](cost-optimisation.md).
 
+An automatic amps command also permits at most one additional current check
+if a cached ramp-up reading would otherwise cause a low-surplus stop. A reading
+that observes the commanded current clears that allowance. The check shares any
+read already due and does not increase background polling or extend the stop
+deadband; confirmed insufficient surplus still stops charging. Allow up to
+$0.002 per successful automatic amps command for this conditional read at the
+documented rate. See [current-check budgeting](cost-optimisation.md).
+
 On an offline app startup, up to three passive recovery reads wait 1, then 2,
 then 5 minutes between attempts. Successful online confirmation ends recovery;
 a recent saved `Complete` reading skips these accelerated reads when the car
