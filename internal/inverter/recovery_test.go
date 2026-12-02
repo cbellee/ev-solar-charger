@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -47,8 +48,11 @@ func alwaysFail(code int) func(*fakeWiNet, int32) int {
 func newFakeWiNet(t *testing.T, failCode func(f *fakeWiNet, login int32) int) *fakeWiNet {
 	t.Helper()
 	f := &fakeWiNet{failCode: failCode}
+	var handlers sync.WaitGroup
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws/home/overview", func(w http.ResponseWriter, r *http.Request) {
+		handlers.Add(1)
+		defer handlers.Done()
 		conn, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			return
@@ -120,7 +124,11 @@ func newFakeWiNet(t *testing.T, failCode func(f *fakeWiNet, login int32) int) *f
 		})(w, r)
 	})
 	f.server = httptest.NewTLSServer(mux)
-	t.Cleanup(f.server.Close)
+	t.Cleanup(func() {
+		f.server.Close()
+		// httptest.Server.Close does not wait for hijacked WebSocket handlers.
+		handlers.Wait()
+	})
 	return f
 }
 
