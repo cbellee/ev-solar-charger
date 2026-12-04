@@ -37,6 +37,7 @@ The inverter is polled every tick (free, local Modbus call), but Tesla API calls
 | First call (no cache) | Immediate | Need initial vehicle state |
 | Offline startup without a recent saved `Complete` reading | At most 3 additional reads, after delays of 1, 2, then 5 minutes | Recover without waiting for the full idle interval; never wake solely for recovery |
 | Successful charge start/stop (automatic or manual) | One confirmation read on the next controller tick | Replace the pre-command cached state before the next control decision |
+| Suspected low surplus after an automatic amps command | At most one additional current check when the stop deadband expires | Avoid stopping on a cached ramp-up current; share any read already due |
 | Charging | `TESLA_CHARGING_POLL_SECONDS` (default 300s) | Track battery % and actual amps with lower data-call spend |
 | Idle / Monitoring | `TESLA_IDLE_POLL_SECONDS` (default 1800s) | Catch out-of-band state changes without frequent polling |
 | Wake Pending | `WAKE_RETRY_INTERVAL_SECONDS` (default 300s) | Re-check periodically if the car still has not come online |
@@ -57,6 +58,28 @@ Budget one additional data request per successful start/stop, approximately
 **$0.002 each** at the documented rate. For example, ten successful starts and
 ten successful stops add up to twenty confirmation reads, or about **$0.04**.
 The estimates below exclude these transition-dependent reads.
+
+The first start confirmation can catch the car still ramping up. Combining
+that low cached current with live grid power after charging ramps up can
+incorrectly report insufficient surplus, causing a stop after roughly 40 seconds
+with the default loop and deadband. Before such a stop, the controller permits
+one additional current check per successful automatic amps command (including
+the amps command preceding a start). A reading that observes the commanded
+current clears this allowance without an extra check.
+
+The check uses the existing read/error path and recomputes the decision from
+confirmed current, never from commanded amps. It does not extend the stop
+deadband: genuinely insufficient surplus still stops charging on that tick.
+Failures consume the allowance and follow existing offline/error handling, not
+an every-tick retry loop. A scheduled poll, telemetry hint, or command
+confirmation due on the same tick shares the read. Manual and test modes do not
+run this automatic current check; normal polling intervals and cooldowns are
+unchanged.
+
+Budget at most **$0.002 per successful automatic amps command** for this
+conditional check, in addition to the start/stop confirmations above. The
+estimates below exclude these checks too. Avoided false start/stop cycles can
+save commands and confirmation reads, but net savings depend on actual usage.
 
 Startup recovery adds at most **$0.006 per app startup** (three additional data
 reads at the documented rate), excluding normal polling, subsequent telemetry

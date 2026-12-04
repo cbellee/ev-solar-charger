@@ -1409,6 +1409,187 @@ func Test_Tick_confirmsSuccessfulChargeCommands(t *testing.T) {
 	}
 }
 
+func Test_Tick_confirmsRampingCurrentBeforeStopping(t *testing.T) {
+	tests := []struct {
+		name       string
+		pvWatts    float64
+		gridWatts  float64
+		actualAmps int
+		readErr    error
+		stopErr    error
+		pollDue    bool
+		wantState  State
+		wantStops  int
+		wantLow    int
+		wantTarget int
+	}{
+		{
+			name: "stable solar after current ramps up", pvWatts: 8000, actualAmps: 25,
+			wantState: StateCharging, wantTarget: 25,
+		},
+		{
+			name: "scheduled poll shares current check", pvWatts: 8000, actualAmps: 25, pollDue: true,
+			wantState: StateCharging, wantTarget: 25,
+		},
+		{
+			name: "cloud removes surplus", pvWatts: 2000, gridWatts: 6000, actualAmps: 25,
+			wantState: StateStoppedLowSurplus, wantStops: 1, wantLow: 3,
+		},
+		{
+			name: "confirmed current remains low", pvWatts: 8000, actualAmps: 1,
+			wantState: StateStoppedLowSurplus, wantStops: 1, wantLow: 3, wantTarget: 1,
+		},
+		{
+			name: "failed confirmation respects backoff", pvWatts: 8000,
+			readErr: errors.New("confirmation unavailable"), wantState: StateError,
+		},
+		{
+			name: "offline confirmation never authorizes control", pvWatts: 8000,
+			readErr: tesla.ErrCarOffline, wantState: StateMonitoring, wantLow: 3,
+		},
+		{
+			name: "failed stop does not replenish read budget", pvWatts: 8000, actualAmps: 1,
+			stopErr: errors.New("stop unavailable"), wantState: StateCharging,
+			wantStops: 1, wantLow: 3, wantTarget: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := defaultCfg()
+			cfg.TeslaChargingPollInterval = 5 * time.Minute
+			cfg.TeslaIdlePollInterval = 30 * time.Minute
+			cfg.TelemetryRefreshMinInterval = time.Minute
+			cfg.ChargeStartRetry = 2 * time.Minute
+			cfg.CommandFailureBackoff = 5 * time.Minute
+			cfg.AmpsChangeThreshold = 2
+			cfg.AmpsAdjustInterval = time.Minute
+			inv := &mockInverter{power: inverter.PowerData{
+				PVWatts: 8000, LoadWatts: 2000, GridWatts: -6000, SurplusWatts: 6000,
+			}}
+			veh := &mockVehicle{chargeState: tesla.ChargeState{
+				IsOnline: true, PluggedIn: true, State: "Stopped",
+			}}
+			ctrl := newTestControllerWithConfig(inv, veh, &mockStore{}, cfg)
+			ctx := context.Background()
+
+			ctrl.Tick(ctx)
+			veh.chargeState = tesla.ChargeState{
+				IsOnline: true, PluggedIn: true, State: "Charging", AmpsActual: 1,
+			}
+			inv.power.LoadWatts = 2240
+			inv.power.GridWatts = -5760
+			inv.power.SurplusWatts = 5760
+			ctrl.Tick(ctx)
+			if veh.stateCalls != 2 || ctrl.GetStateSnapshot().State != StateCharging {
+				t.Fatal("expected one start confirmation while the current is still ramping")
+			}
+
+			inv.power = inverter.PowerData{
+				PVWatts: tt.pvWatts, GridWatts: tt.gridWatts, LoadWatts: tt.pvWatts + tt.gridWatts,
+			}
+			veh.chargeState.AmpsActual = tt.actualAmps
+			veh.stateErr = tt.readErr
+			veh.stopErr = tt.stopErr
+			for range cfg.DeadbandPolls - 1 {
+				ctrl.Tick(ctx)
+			}
+			if veh.stateCalls != 2 || len(veh.getCalls()) != 2 {
+				t.Fatal("current check must wait for the existing stop deadband")
+			}
+			if tt.pollDue {
+				ctrl.mu.Lock()
+				ctrl.lastTeslaPoll = time.Now().Add(-cfg.TeslaChargingPollInterval)
+				ctrl.mu.Unlock()
+			}
+			ctrl.Tick(ctx)
+
+			snap := ctrl.GetStateSnapshot()
+			if snap.State != tt.wantState || snap.ConsecutiveLow != tt.wantLow || snap.TargetAmps != tt.wantTarget {
+				t.Errorf("state=%s low=%d target=%d, want state=%s low=%d target=%d",
+					snap.State, snap.ConsecutiveLow, snap.TargetAmps, tt.wantState, tt.wantLow, tt.wantTarget)
+			}
+			if veh.stateCalls != 3 {
+				t.Errorf("vehicle reads = %d, want initial read, start confirmation and one current check", veh.stateCalls)
+			}
+			stops := 0
+			for _, call := range veh.getCalls() {
+				if call == "StopCharging" {
+					stops++
+				}
+			}
+			if stops != tt.wantStops {
+				t.Errorf("stop commands = %d, want %d", stops, tt.wantStops)
+			}
+			if tt.readErr != nil || tt.stopErr != nil {
+				for range 3 {
+					ctrl.Tick(ctx)
+				}
+				if veh.stateCalls != 3 {
+					t.Errorf("failed confirmation/command caused repeated current reads: %d", veh.stateCalls)
+				}
+			}
+		})
+	}
+}
+
+func Test_Tick_settledCurrentNeedsNoExtraCheck(t *testing.T) {
+	cfg := defaultCfg()
+	cfg.TeslaChargingPollInterval = 5 * time.Minute
+	inv := &mockInverter{power: inverter.PowerData{
+		PVWatts: 8000, LoadWatts: 2000, GridWatts: -6000, SurplusWatts: 6000,
+	}}
+	veh := &mockVehicle{chargeState: tesla.ChargeState{
+		IsOnline: true, PluggedIn: true, State: "Stopped",
+	}}
+	ctrl := newTestControllerWithConfig(inv, veh, &mockStore{}, cfg)
+	ctx := context.Background()
+	ctrl.Tick(ctx)
+	veh.chargeState = tesla.ChargeState{
+		IsOnline: true, PluggedIn: true, State: "Charging", AmpsActual: 25,
+	}
+	inv.power = inverter.PowerData{PVWatts: 8000, LoadWatts: 8000}
+	ctrl.Tick(ctx)
+
+	inv.power = inverter.PowerData{PVWatts: 2000, LoadWatts: 8000, GridWatts: 6000}
+	for range cfg.DeadbandPolls {
+		ctrl.Tick(ctx)
+	}
+	if veh.stateCalls != 2 || ctrl.GetStateSnapshot().State != StateStoppedLowSurplus {
+		t.Errorf("settled current should stop on real low surplus without another read: reads=%d state=%s",
+			veh.stateCalls, ctrl.GetStateSnapshot().State)
+	}
+}
+
+func Test_Tick_confirmsCurrentAfterAmpsAdjustment(t *testing.T) {
+	cfg := defaultCfg()
+	cfg.TeslaChargingPollInterval = 5 * time.Minute
+	cfg.AmpsAdjustInterval = time.Minute
+	inv := &mockInverter{power: inverter.PowerData{
+		PVWatts: 8000, LoadWatts: 2480, GridWatts: -5520, SurplusWatts: 5520,
+	}}
+	veh := &mockVehicle{chargeState: tesla.ChargeState{
+		IsOnline: true, PluggedIn: true, State: "Charging", AmpsActual: 2,
+	}}
+	ctrl := newTestControllerWithConfig(inv, veh, &mockStore{}, cfg)
+	ctx := context.Background()
+	ctrl.Tick(ctx)
+	if calls := veh.getCalls(); len(calls) != 1 || calls[0] != "SetChargingAmps:25" {
+		t.Fatalf("expected automatic amps adjustment, got %v", calls)
+	}
+
+	inv.power = inverter.PowerData{PVWatts: 8000, LoadWatts: 8000}
+	veh.chargeState.AmpsActual = 25
+	for range cfg.DeadbandPolls {
+		ctrl.Tick(ctx)
+	}
+	if snap := ctrl.GetStateSnapshot(); snap.State != StateCharging || snap.TargetAmps != 25 || snap.ConsecutiveLow != 0 {
+		t.Errorf("stopped on pre-adjustment current: %+v", snap)
+	}
+	if veh.stateCalls != 2 || len(veh.getCalls()) != 1 {
+		t.Errorf("expected one current check without another command, got reads=%d calls=%v", veh.stateCalls, veh.getCalls())
+	}
+}
+
 func Test_Tick_chargeConfirmationFailureDoesNotRepeatRead(t *testing.T) {
 	cfg := defaultCfg()
 	cfg.ChargeStartRetry = 5 * time.Minute
